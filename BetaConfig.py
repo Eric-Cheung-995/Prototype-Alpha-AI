@@ -1,0 +1,1 @@
+AI_INPUT_SIZE = 1024
