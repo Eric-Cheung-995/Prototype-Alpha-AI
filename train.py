@@ -1,5 +1,6 @@
 import os 
 import torch
+import math
 import csv
 import random
 import torch.nn as nn
@@ -14,6 +15,7 @@ from sequence_patterns import generate_pattern, to_tensor
 from BetaConfig import AI_INPUT_SIZE
 from vocab_manager import VocabManager
 from seq2seq_model import Seq2SeqHTML
+from difflib import SequenceMatcher
 from bpe_tokenizer import BPETokenizer
 #from DeltaAIFunctions import save_ai, load_ai
 
@@ -270,6 +272,59 @@ def generate_sequence(model, input_tensor, sos_token, eos_token, max_len, device
     return generated[1:]  # remove SOS
 
 
+def beam_search_generate(model, input_tensor, sos_token, eos_token, device, beam_size=3, max_len=50):
+    model.eval()
+
+    with torch.no_grad():
+
+        # Each beam: (sequence, score, decoder_input)
+        beams = [([sos_token], 0.0, torch.tensor([[sos_token]], device=device))]
+
+        completed = []
+
+        for _ in range(max_len):
+
+            new_beams = []
+
+            for seq, score, dec_input in beams:
+
+                output = model(input_tensor, dec_input)
+                logits = output[:, -1, :]
+                log_probs = torch.log_softmax(logits, dim=-1)
+
+                topk = torch.topk(log_probs, beam_size)
+
+                for i in range(beam_size):
+                    token = topk.indices[0, i].item()
+                    token_score = topk.values[0, i].item()
+
+                    new_seq = seq + [token]
+                    new_score = score + token_score
+
+                    new_dec_input = torch.cat(
+                        [dec_input, torch.tensor([[token]], device=device)],
+                        dim=1
+                    )
+
+                    if token == eos_token:
+                        completed.append((new_seq, new_score))
+                    else:
+                        new_beams.append((new_seq, new_score, new_dec_input))
+
+            beams = sorted(new_beams, key=lambda x: x[1], reverse=True)[:beam_size]
+
+            if not beams:
+                break
+
+        # If nothing completed, use best partial
+        if completed:
+            best_seq = max(completed, key=lambda x: x[1])[0]
+        else:
+            best_seq = beams[0][0]
+
+        return best_seq[1:]  # remove SOS
+
+
 def TrainHTMLRemoval(model_name, training_folder):
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -310,9 +365,12 @@ def TrainHTMLRemoval(model_name, training_folder):
         model_loaded = False
 
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
-    criterion = torch.nn.CrossEntropyLoss(ignore_index=pad_token)
+    criterion = torch.nn.CrossEntropyLoss(
+        ignore_index=pad_token,
+        reduction='none'
+    )
 
-    epochs = 750 if model_loaded else 200
+    epochs = 500 if model_loaded else 200
 
     # ----------------------
     # TRAINING
@@ -326,7 +384,7 @@ def TrainHTMLRemoval(model_name, training_folder):
     consecutive_passes = 0
    
     difficulty = 1
-    max_difficulty = 5
+    max_difficulty = 20
     num_files = 100
     jar_path = "Alpha3.jar"
     
@@ -410,16 +468,23 @@ def TrainHTMLRemoval(model_name, training_folder):
             input_tensor = torch.tensor([input_indices], dtype=torch.long).to(device)
         
             # Generate WITHOUT teacher forcing
-            pred_tokens = generate_sequence(
+            pred_tokens = beam_search_generate(
                 model,
                 input_tensor,
                 sos_token,
                 eos_token,
-                max_len=len(input_indices) + 5,
-                device=device
+                device,
+                beam_size=3,
+                max_len=len(input_indices) + 5
             )
         
-            pred_text = bpe.decode(pred_tokens)
+            clean_tokens = []
+            for t in pred_tokens:
+                if t == eos_token:
+                    break
+                clean_tokens.append(t)
+            
+            pred_text = bpe.decode(clean_tokens)
         
             # ----------------------
             # METRICS
@@ -430,11 +495,11 @@ def TrainHTMLRemoval(model_name, training_folder):
             pred_tokens_split = pred_text.split()
         
             # Token accuracy (safe zip)
-            correct_tokens = sum(
-                1 for p, t in zip(pred_tokens_split, target_tokens) if p == t
-            )
-        
-            token_acc = correct_tokens / max(1, len(target_tokens))
+            token_acc = SequenceMatcher(
+                    None,
+                    target_tokens,
+                    pred_tokens_split
+                ).ratio()
         
             # ----------------------
             # LAST TOKEN ACCURACY (NEW)
@@ -501,20 +566,61 @@ def TrainHTMLRemoval(model_name, training_folder):
                     partial_output = model(input_tensor, decoder_input)
                     pred_tokens = partial_output.argmax(dim=-1)
         
-                for i in range(1, decoder_input_modified.shape[1]):
-                    if random.random() < 0.3:
+                seq_len = decoder_input_modified.shape[1]
+
+                for i in range(1, seq_len):
+                
+                    # Less corruption near the end
+                    position_ratio = i / seq_len
+                
+                    corruption_prob = 0.3 * (1.0 - position_ratio)
+                
+                    if random.random() < corruption_prob:
                         decoder_input_modified[0, i] = pred_tokens[0, i-1]
         
             # ----------------------
             # FORWARD
             # ----------------------
             output = model(input_tensor, decoder_input_modified)
-        
-            loss = criterion(
+
+            # ----------------------
+            # TOKEN LOSS
+            # ----------------------
+            loss_raw = criterion(
                 output.reshape(-1, output.shape[-1]),
                 decoder_target.reshape(-1)
             )
+            
+            # ----------------------
+            # EOS WEIGHTING
+            # ----------------------
+            weights = torch.ones_like(
+                decoder_target,
+                dtype=torch.float,
+                device=device
+            )
+            
+            # Increase weight on final token (EOS)
+            weights[:, -1] = 3.0
+            
+            # Flatten weights
+            weights = weights.reshape(-1)
+            
+            # Weighted mean loss
+            loss = (loss_raw * weights).mean()
         
+            # ----------------------
+            # LAST TOKEN BOOST
+            # ----------------------
+            last_logits = output[:, -1, :]
+            last_targets = decoder_target[:, -1]
+            
+            last_loss = torch.nn.functional.cross_entropy(
+                last_logits,
+                last_targets
+            )
+            
+            loss = loss + (0.5 * last_loss)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -542,11 +648,13 @@ def TrainHTMLRemoval(model_name, training_folder):
                 target_tokens = tgt.split()
                 pred_tokens_split = pred_text.split()
         
-                correct_tokens = sum(
-                    1 for p, t in zip(pred_tokens_split, target_tokens) if p == t
-                )
-        
-                token_acc = correct_tokens / max(1, len(target_tokens))
+                
+
+                token_acc = SequenceMatcher(
+                    None,
+                    target_tokens,
+                    pred_tokens_split
+                ).ratio()
         
                 # ACCUMULATE (RESTORED)
                 epoch_exact_matches += exact_match
@@ -573,8 +681,8 @@ def TrainHTMLRemoval(model_name, training_folder):
                 #pass check
         
         if (
-            avg_exact_match >= 0.90 and
-            avg_token_acc >= 0.80
+            avg_exact_match >= 0.60 and
+            avg_token_acc >= 0.90
         ):
             consecutive_passes += 1
         else:

@@ -212,8 +212,8 @@ def TestHTMLRemoval(model_name, file_path, max_len=200):
     return result
      
 if __name__ == "__main__":
-    TestPictures()
+    #TestPictures()
     
     #TestSequence("Patterns", "1,2,3,5,8")
     
-    #TestHTMLRemoval("HTML", "Test.html")
+    TestHTMLRemoval("HTML", "Test.html")
